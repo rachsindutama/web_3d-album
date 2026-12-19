@@ -1,0 +1,6 @@
+{
+  "name": "Lumière Album 3D",
+  "description": "Studio animasi 3D sinematik dan generator video AI untuk promosi album foto pernikahan hardcover.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
