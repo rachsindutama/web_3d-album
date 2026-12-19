@@ -118,13 +118,19 @@ function evaluateChoreography(
     );
     outLookAt.set(0, 0.1, 0.04);
     const sheetNum = Math.min(TOTAL_SHEETS, Math.floor(manualPageProgress + 0.15) + 1);
+    const isClosedBack = manualPageProgress >= TOTAL_SHEETS - 0.12;
+    const isClosingBack = manualPageProgress > TOTAL_SHEETS - 0.95 && !isClosedBack;
     return {
       coverOpen: manualCoverOpen,
       pageProgress: manualPageProgress,
       phaseLabel:
-        manualCoverOpen > 0.5
-          ? `Sheet ${sheetNum}/${TOTAL_SHEETS} · Hal ${sheetNum * 2 - 1}–${sheetNum * 2}`
-          : 'Sampul Tertutup',
+        manualCoverOpen <= 0.5
+          ? 'Sampul Depan Tertutup'
+          : isClosedBack
+            ? 'Sampul Belakang Tertutup'
+            : isClosingBack
+              ? 'Menutup Sampul Belakang'
+              : `Sheet ${sheetNum}/${TOTAL_SHEETS} · Hal ${sheetNum * 2 - 1}–${sheetNum * 2}`,
     };
   }
 
@@ -189,12 +195,13 @@ function evaluateChoreography(
     );
     outLookAt.set(0, 0.14, 0.04);
 
-    // Smooth cadence pausing subtly on each of the 10 spreads (9 leaf turns)
-    const rawStep = u * (MAX_PAGE_PROGRESS + 0.6);
+    // Smooth cadence pausing subtly on each of the 10 spreads (9 leaf turns -> Sheet 10/10)
+    const maxSheetTurn = TOTAL_SHEETS - 1;
+    const rawStep = u * (maxSheetTurn + 0.6);
     const leafIdx = Math.floor(rawStep);
     const frac = rawStep - leafIdx;
     const easedFrac = smoothstep(0.22, 0.88, frac);
-    const pageProgress = Math.min(MAX_PAGE_PROGRESS, leafIdx + easedFrac);
+    const pageProgress = Math.min(maxSheetTurn, leafIdx + easedFrac);
 
     const sheetNum = Math.min(TOTAL_SHEETS, Math.floor(pageProgress + 0.15) + 1);
     return {
@@ -204,26 +211,26 @@ function evaluateChoreography(
     };
   }
 
-  // Phase 5 (0.88 - 1.00): Graceful closing back to hero sunlit flat-lay angle
+  // Phase 5 (0.88 - 1.00): Close the Back Cover completely over the 10-sheet block
   const u = smoothstep(0.88, 1.0, t);
   const openScale = isPortraitFrame ? 1.58 : 1.08;
-  const endAngle = -0.42;
+  const endAngle = -0.35;
   const endRadius = 4.2 * distScale;
 
   outCamPos.set(
     THREE.MathUtils.lerp(0.85, Math.sin(endAngle) * endRadius, u),
-    THREE.MathUtils.lerp(5.3 * openScale, 4.65, u),
+    THREE.MathUtils.lerp(5.3 * openScale, 4.5, u),
     THREE.MathUtils.lerp(3.55 * openScale, Math.cos(endAngle) * endRadius, u)
   );
-  outLookAt.set(0.02 * u, THREE.MathUtils.lerp(0.14, 0.14, u), 0.02 * u);
+  outLookAt.set(0.02 * u, 0.14, 0.02 * u);
 
-  const pageProgress = MAX_PAGE_PROGRESS * (1 - smoothstep(0.88, 0.93, t));
-  const coverOpen = 1 - smoothstep(0.92, 0.98, t);
+  const closeBackU = smoothstep(0.88, 0.96, t);
+  const pageProgress = (TOTAL_SHEETS - 1) + closeBackU; // 9 -> 10 (Back Cover closes 100%)
 
   return {
-    coverOpen,
+    coverOpen: 1,
     pageProgress,
-    phaseLabel: 'Penutupan Elegan',
+    phaseLabel: closeBackU > 0.9 ? 'Sampul Belakang Tertutup' : 'Menutup Sampul Belakang',
   };
 }
 
@@ -890,9 +897,11 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
         );
         albumRig.setPose(currentCoverOpen, currentPageProg);
 
-        // Expand crisp contact AO shadow width smoothly when album opens 180°
-        contactShadowMesh.scale.x = 1 + currentCoverOpen * 0.94;
-        contactShadowMesh.position.x = THREE.MathUtils.lerp(0.06, 0.04, currentCoverOpen);
+        // Expand crisp contact AO shadow width when open flat, and shrink cleanly when closed front OR closed back!
+        const backCloseFactor = THREE.MathUtils.clamp(currentPageProg - (TOTAL_SHEETS - 1), 0, 1);
+        const openFootprint = currentCoverOpen * (1 - backCloseFactor);
+        contactShadowMesh.scale.x = 1 + openFootprint * 0.94;
+        contactShadowMesh.position.x = THREE.MathUtils.lerp(0.06, 0.04, openFootprint);
 
         // Gentle organic window-breeze sway on dappled botanical sunlight gobo
         const breeze = now * 0.00035;

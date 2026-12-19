@@ -301,18 +301,22 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
                   </span>
                 </label>
                 <label className="flex items-center gap-3 text-xs text-[#C7BEB1]">
-                  <span className="w-24 shrink-0">Balik Sheet</span>
+                  <span className="w-24 shrink-0">Balik &amp; Tutup</span>
                   <input
                     type="range"
                     min={0}
-                    max={9}
+                    max={10}
                     step={0.02}
                     value={manualPageProgress}
                     onChange={(e) => onChangeManualPageProgress(parseFloat(e.target.value))}
                     className="studio-slider flex-1"
                   />
                   <span className="w-16 text-right font-mono text-[11px] text-[#E5C158] tabular-nums">
-                    {Math.min(10, Math.floor(manualPageProgress + 0.15) + 1)}/10
+                    {manualPageProgress >= 9.85
+                      ? 'Tutup'
+                      : manualPageProgress > 9.05
+                        ? `${Math.round((manualPageProgress - 9) * 100)}%`
+                        : `${Math.min(10, Math.floor(manualPageProgress + 0.15) + 1)}/10`}
                   </span>
                 </label>
               </div>

@@ -15,14 +15,14 @@ import {
 } from './albumTextures';
 
 export const TOTAL_SHEETS = 10; // 10 sheets = 20 pages (halaman)
-export const MAX_PAGE_PROGRESS = TOTAL_SHEETS - 1; // 9 rigid turning leaves separating Sheet 1 .. Sheet 10
+export const MAX_PAGE_PROGRESS = TOTAL_SHEETS; // 0..9 flips all 10 spreads (20 pages); 9..10 closes the Back Cover completely
 
 export interface AlbumRig {
   root: THREE.Group;
   /**
    * Smoothly sets the physical pose of the 10-sheet (20-page) true lay-flat flush-mount album.
-   * @param coverOpen 0 (closed) to 1 (180-degree dead-flat flush-mount lay-flat spread)
-   * @param pageProgress 0 to 9 (turns 9 rigid PVC-core flush-mount leaves across 10 spreads / 20 pages)
+   * @param coverOpen 0 (closed front) to 1 (180-degree dead-flat flush-mount lay-flat spread)
+   * @param pageProgress 0 to 10 (0..9 turns all 9 rigid leaves across 10 spreads / 20 pages; 9..10 closes Back Cover)
    */
   setPose: (coverOpen: number, pageProgress: number) => void;
   updateConfig: (config: AlbumConfig, loadedImages: HTMLImageElement[]) => void;
@@ -33,7 +33,7 @@ export interface AlbumRig {
 const ALBUM_W = 3.4;
 const ALBUM_D = 2.5;
 const BOARD_T = 0.036; // 3.6mm leather-wrapped hardcover board
-const LEAF_COUNT = MAX_PAGE_PROGRESS; // 9 rigid flush-mount turning leaves
+const LEAF_COUNT = TOTAL_SHEETS - 1; // 9 rigid flush-mount turning leaves
 const BOARD_COUNT = LEAF_COUNT + 2; // 11 rigid PVC-core boards: 1 front sheet + 9 leaves + 1 back sheet = 10 spreads (20 pages)
 const SHEET_T = 0.009; // 0.9mm authentic black-PVC-core flush-mount board
 const BLOCK_T = BOARD_COUNT * SHEET_T; // 0.099 (~10mm sleek 10-sheet block)
@@ -493,10 +493,10 @@ export function createWeddingAlbumRig(
   let lastCoverKey = -1;
   let lastPageKey = -1;
 
-  // --- TRUE LAY-FLAT FLUSH-MOUNT KINEMATICS (ZERO CURVED LIPATAN, ZERO STEP, ZERO FLOATING COVER) ---
+  // --- TRUE LAY-FLAT FLUSH-MOUNT KINEMATICS (FRONT CLOSED -> 10 SHEETS / 20 PAGES -> BACK CLOSED) ---
   const setPose = (coverOpenRaw: number, pageProgressRaw: number) => {
     const coverOpen = THREE.MathUtils.clamp(coverOpenRaw, 0, 1);
-    const pageProgress = THREE.MathUtils.clamp(pageProgressRaw, 0, LEAF_COUNT);
+    const pageProgress = THREE.MathUtils.clamp(pageProgressRaw, 0, MAX_PAGE_PROGRESS);
 
     const cKey = Math.round(coverOpen * 10000);
     const pKey = Math.round(pageProgress * 10000);
@@ -508,6 +508,11 @@ export function createWeddingAlbumRig(
     const frontOpen = easeInOutCubic(coverOpen);
     const spineOpen = easeInOutCubic(Math.max(0, (coverOpen - 0.14) / 0.86));
     const pageGate = THREE.MathUtils.smoothstep(coverOpen, 0.78, 0.98);
+
+    // Back-cover closing phase (pageProgress 9 -> 10) mirrors opening the front cover
+    const backClose = THREE.MathUtils.clamp(pageProgress - LEAF_COUNT, 0, 1) * pageGate;
+    const backSwing = easeInOutCubic(backClose);
+    const spineBackClose = easeInOutCubic(Math.min(1, backClose / 0.86));
 
     // 2. Count exact rigid boards on Left vs Right stacks (always sums to 11 boards = 10 spreads / 20 pages)
     let turnedCount = 0;
@@ -541,45 +546,71 @@ export function createWeddingAlbumRig(
     const cosR = Math.cos(tiltR);
     const sinR = Math.sin(tiltR);
 
-    // Active panoramic center crease glides cleanly from closed inner spine (+0.022) to x = 0 when open
+    // Active center crease glides cleanly from closed front (+0.022) -> open (0) -> closed back (-0.022)
     const closedEdgeX = BOARD_T * 0.5 + 0.004;
-    const seamX = (1 - spineOpen) * closedEdgeX;
+    const seamX = (1 - spineOpen) * closedEdgeX - spineBackClose * closedEdgeX;
 
     // 3. EXACT 3-PIECE HARDCOVER CASE LINKAGE (ZERO DISCONNECTION, CONSTANT SPINE_W!)
     const dBack = hRight - BOARD_T * 0.5;
-    const xA = (aAlong * cosR - dBack * sinR) * spineOpen;
-    const yA = ySeam - aAlong * sinR - dBack * cosR;
+    const xAOpen = (aAlong * cosR - dBack * sinR) * spineOpen;
+    const yAOpen = ySeam - aAlong * sinR - dBack * cosR;
 
     const dFront = hLeft - BOARD_T * 0.5;
     const yBOpen = ySeam - bAlong * sinL - dFront * cosL;
-    const dyOpen = THREE.MathUtils.clamp(yBOpen - yA, -SPINE_W * 0.96, SPINE_W * 0.96);
+    const dyOpen = THREE.MathUtils.clamp(yBOpen - yAOpen, -SPINE_W * 0.96, SPINE_W * 0.96);
     const dxOpen = Math.sqrt(Math.max(0.0001, SPINE_W * SPINE_W - dyOpen * dyOpen));
     const spineRzOpen = Math.atan2(-dyOpen, dxOpen);
-    const spineRz = THREE.MathUtils.lerp(-Math.PI * 0.5, spineRzOpen, spineOpen);
+    const spineRzMid = THREE.MathUtils.lerp(-Math.PI * 0.5, spineRzOpen, spineOpen);
 
-    // Position Back Cover at Hinge A (outer-right edge stays solidly grounded at y = 0!)
+    // When closing Back Cover (pageProgress 9..10), Hinge B stays grounded while Spine pivots cleanly up to +90°
+    const xBBase = xAOpen - SPINE_W * Math.cos(spineRzMid);
+    const yBBase = yAOpen - SPINE_W * Math.sin(spineRzMid);
+    const spineRz = THREE.MathUtils.lerp(spineRzMid, Math.PI * 0.5, spineBackClose);
+
+    const xA = xBBase + SPINE_W * Math.cos(spineRz);
+    const yA = yBBase + SPINE_W * Math.sin(spineRz);
+
+    // Position Back Cover at Hinge A (open -tiltR -> swings smoothly to 180° closed on top of stack!)
+    const backDirAngle = THREE.MathUtils.lerp(-tiltR, Math.PI, backSwing);
     backCoverPivot.position.set(xA, yA, 0);
-    backCoverPivot.rotation.z = -tiltR;
+    backCoverPivot.rotation.z = backDirAngle;
 
     // Position Continuous Leather Spine Board from Hinge A to Hinge B
     spinePivot.position.set(xA, yA, 0);
     spinePivot.rotation.z = spineRz;
 
-    // Position Front Cover at Hinge B (outer-left edge stays solidly grounded at y = 0!)
+    // Position Front Cover at Hinge B (stays locked flat on table while Back Cover closes!)
     const frontDirAngle = frontOpen * (Math.PI + tiltL);
     const frontWorldRz = frontDirAngle - Math.PI;
     frontCoverPivot.rotation.z = frontWorldRz - spineRz;
 
-    // Center the album horizontally in studio frame
-    bookBody.position.x = THREE.MathUtils.lerp(-ALBUM_W * 0.5, 0, spineOpen);
+    // Center the album horizontally whether closed front, open wide, or closed back!
+    bookBody.position.x =
+      THREE.MathUtils.lerp(-ALBUM_W * 0.5, 0, spineOpen) +
+      THREE.MathUtils.lerp(0, ALBUM_W * 0.5, spineBackClose);
 
-    // 4. BACK SHEET (idx = 10, Halaman 20): 100% rigid flat board on top of Back Cover
+    // 4. BACK SHEET (idx = 10, Halaman 20): 100% rigid flat board glued flush to inside of Back Cover from open to closed!
+    const coverInset = BOARD_T * 0.5 + 0.5 * SHEET_T;
+    const bDirX = Math.cos(backDirAngle);
+    const bDirY = Math.sin(backDirAngle);
+    const bInX = -Math.sin(backDirAngle);
+    const bInY = Math.cos(backDirAngle);
+    const bBaseX = xA + bInX * coverInset;
+    const bBaseY = yA + bInY * coverInset;
     const backDepth = (rightBoards - 0.5) * SHEET_T;
+    const bTargetOpenX = seamX + sinR * backDepth;
+    const bTargetOpenY = ySeam - cosR * backDepth;
+    const bAlongOpen = (bTargetOpenX - bBaseX) * cosR + (bTargetOpenY - bBaseY) * -sinR;
+    const bAlongOffset = THREE.MathUtils.lerp(
+      closedEdgeX,
+      bAlongOpen,
+      Math.pow(1 - backSwing, 1.55)
+    );
     positionRigidFlushSheet(
       backSheet,
-      seamX + sinR * backDepth,
-      ySeam - cosR * backDepth,
-      -tiltR
+      bBaseX + bDirX * bAlongOffset,
+      bBaseY + bDirY * bAlongOffset,
+      backDirAngle
     );
 
     // 5. FRONT SHEET (idx = 0, Halaman 1): 100% rigid flat board glued flush to inside of Front Cover from 0° to 180°!
@@ -589,7 +620,6 @@ export function createWeddingAlbumRig(
     const dirY = Math.sin(frontDirAngle);
     const inX = Math.sin(frontDirAngle);
     const inY = -Math.cos(frontDirAngle);
-    const coverInset = BOARD_T * 0.5 + 0.5 * SHEET_T;
 
     const baseX = xB + inX * coverInset;
     const baseY = yB + inY * coverInset;
