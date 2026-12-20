@@ -10,7 +10,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import {
+  ALBUM_TYPES,
   AlbumConfig,
+  AlbumTypeId,
   AnimationMode,
   AspectRatioMode,
   PromoOverlayConfig,
@@ -18,8 +20,6 @@ import {
 } from '../types';
 import {
   AlbumRig,
-  MAX_PAGE_PROGRESS,
-  TOTAL_SHEETS,
   createWeddingAlbumRig,
 } from './albumModel';
 import {
@@ -62,11 +62,33 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+function formatAlbumSpreadLabel(
+  albumType: AlbumTypeId,
+  coverOpen: number,
+  pageProgress: number
+): string {
+  const spec = ALBUM_TYPES[albumType];
+  if (coverOpen <= 0.5) return 'Sampul Depan Tertutup';
+  if (pageProgress >= spec.maxPageProgress - 0.12) return 'Sampul Belakang Tertutup';
+  if (pageProgress > spec.leafCount + 0.05) return 'Menutup Sampul Belakang';
+
+  if (albumType === 'magnetic-30x30') {
+    const turned = Math.min(spec.leafCount, Math.floor(pageProgress + 0.35));
+    if (turned <= 0) return 'Hal 1 / 50 · Kolase 5 Foto 4R';
+    if (turned >= spec.leafCount) return 'Hal 50 / 50 · Kolase 5 Foto 4R';
+    return `Hal ${turned * 2}–${turned * 2 + 1} / 50 · 5 Foto 4R`;
+  }
+
+  const sheetNum = Math.min(10, Math.floor(pageProgress + 0.15) + 1);
+  return `Sheet ${sheetNum}/10 · Hal ${sheetNum * 2 - 1}–${sheetNum * 2}`;
+}
+
 /**
  * Computes scripted camera position, lookAt target, album cover open amount,
- * page turning progress (0..9 across 10 sheets / 20 pages), and phase label.
+ * page turning progress, and phase label for either Magnetic 30x30 (50 pages) or Flush-Mount (20 pages).
  */
 function evaluateChoreography(
+  albumType: AlbumTypeId,
   mode: AnimationMode,
   t: number,
   isPortraitFrame: boolean,
@@ -75,7 +97,9 @@ function evaluateChoreography(
   outCamPos: THREE.Vector3,
   outLookAt: THREE.Vector3
 ): { coverOpen: number; pageProgress: number; phaseLabel: string } {
-  const distScale = isPortraitFrame ? 1.48 : 1.0;
+  const spec = ALBUM_TYPES[albumType];
+  const isMagnetic = albumType === 'magnetic-30x30';
+  const distScale = (isPortraitFrame ? 1.48 : 1.0) * (isMagnetic ? 1.05 : 1.0);
 
   if (mode === 'orbit') {
     const angle = t * Math.PI * 2 - Math.PI * 0.12;
@@ -85,7 +109,7 @@ function evaluateChoreography(
       3.9 + Math.sin(t * Math.PI * 2) * 0.45,
       Math.cos(angle) * radius
     );
-    outLookAt.set(0, 0.14, 0);
+    outLookAt.set(0, 0.16, 0);
     return {
       coverOpen: 0,
       pageProgress: 0,
@@ -101,7 +125,7 @@ function evaluateChoreography(
       2.35 + Math.cos(t * Math.PI * 2) * 0.25,
       radius * 0.78
     );
-    outLookAt.set(0.12, 0.18, 0.04);
+    outLookAt.set(0.12, 0.2, 0.04);
     return {
       coverOpen: 0,
       pageProgress: 0,
@@ -110,48 +134,43 @@ function evaluateChoreography(
   }
 
   if (mode === 'open') {
-    const openSpreadScale = isPortraitFrame ? 1.62 : 1.12;
+    const openSpreadScale = (isPortraitFrame ? 1.62 : 1.12) * (isMagnetic ? 1.06 : 1.0);
     outCamPos.set(
       0.1,
       5.5 * openSpreadScale,
       3.25 * openSpreadScale
     );
-    outLookAt.set(0, 0.1, 0.04);
-    const sheetNum = Math.min(TOTAL_SHEETS, Math.floor(manualPageProgress + 0.15) + 1);
-    const isClosedBack = manualPageProgress >= TOTAL_SHEETS - 0.12;
-    const isClosingBack = manualPageProgress > TOTAL_SHEETS - 0.95 && !isClosedBack;
+    outLookAt.set(0, 0.12, 0.04);
+    const clampedPage = THREE.MathUtils.clamp(manualPageProgress, 0, spec.maxPageProgress);
     return {
       coverOpen: manualCoverOpen,
-      pageProgress: manualPageProgress,
-      phaseLabel:
-        manualCoverOpen <= 0.5
-          ? 'Sampul Depan Tertutup'
-          : isClosedBack
-            ? 'Sampul Belakang Tertutup'
-            : isClosingBack
-              ? 'Menutup Sampul Belakang'
-              : `Sheet ${sheetNum}/${TOTAL_SHEETS} · Hal ${sheetNum * 2 - 1}–${sheetNum * 2}`,
+      pageProgress: clampedPage,
+      phaseLabel: formatAlbumSpreadLabel(albumType, manualCoverOpen, clampedPage),
     };
   }
 
   // Full Cinematic Promotional Reel (mode === 'cinematic')
-  // Phase 1 (0.00 - 0.20): Editorial flat-lay & 3/4 sunlit tabletop sweep (100% full-bleed surface, zero void!)
-  if (t < 0.2) {
-    const u = smoothstep(0.0, 0.2, t);
-    const angle = THREE.MathUtils.lerp(-0.42, 0.36, u);
-    const radius = THREE.MathUtils.lerp(4.2, 3.85, u) * distScale;
+  // Phase 1 (0.00 - 0.18): Starts straight-on editorial flat-lay overhead (matching hero showcase) then sweeps gently to 3/4
+  if (t < 0.18) {
+    const u = smoothstep(0.0, 0.18, t);
     outCamPos.set(
-      Math.sin(angle) * radius,
-      THREE.MathUtils.lerp(4.65, 3.85, u),
-      Math.cos(angle) * radius
+      THREE.MathUtils.lerp(0, 1.35 * distScale, u),
+      THREE.MathUtils.lerp(6.15 * distScale, 3.85, u),
+      THREE.MathUtils.lerp(0.68 * distScale, 3.6 * distScale, u)
     );
-    outLookAt.set(0.02, 0.14, 0.02);
-    return { coverOpen: 0, pageProgress: 0, phaseLabel: 'Sorotan Sinar & Tekstur Kulit' };
+    outLookAt.set(0, 0.16, 0);
+    return {
+      coverOpen: 0,
+      pageProgress: 0,
+      phaseLabel: isMagnetic
+        ? 'Album Magnetic 30×30 · Tekstur Kulit'
+        : 'Sorotan Sinar & Tekstur Kulit',
+    };
   }
 
-  // Phase 2 (0.20 - 0.32): Editorial close-up past gold foil, pebble leather & chrome silver corner
-  if (t < 0.32) {
-    const u = smoothstep(0.2, 0.32, t);
+  // Phase 2 (0.18 - 0.29): Editorial close-up past gold foil, pebble leather & chrome silver corner
+  if (t < 0.29) {
+    const u = smoothstep(0.18, 0.29, t);
     const s = isPortraitFrame ? 1.38 : 1.0;
     outCamPos.set(
       THREE.MathUtils.lerp(1.4, 1.15, u) * s,
@@ -160,16 +179,16 @@ function evaluateChoreography(
     );
     outLookAt.set(
       THREE.MathUtils.lerp(0.02, 0.42, u),
-      THREE.MathUtils.lerp(0.14, 0.18, u),
+      THREE.MathUtils.lerp(0.16, 0.2, u),
       THREE.MathUtils.lerp(0.02, 0.2, u)
     );
     return { coverOpen: 0, pageProgress: 0, phaseLabel: 'Close-Up Foil & Sudut Logam' };
   }
 
-  // Phase 3 (0.32 - 0.46): Pull back smoothly as 3-piece hardcover opens lay-flat
-  if (t < 0.46) {
-    const u = smoothstep(0.32, 0.46, t);
-    const openScale = isPortraitFrame ? 1.58 : 1.08;
+  // Phase 3 (0.29 - 0.42): Pull back smoothly as 3-piece hardcover opens flat
+  if (t < 0.42) {
+    const u = smoothstep(0.29, 0.42, t);
+    const openScale = (isPortraitFrame ? 1.58 : 1.08) * (isMagnetic ? 1.06 : 1.0);
     outCamPos.set(
       THREE.MathUtils.lerp(1.35 * (isPortraitFrame ? 1.38 : 1), -0.25, u),
       THREE.MathUtils.lerp(1.52, 5.45 * openScale, u),
@@ -177,43 +196,51 @@ function evaluateChoreography(
     );
     outLookAt.set(
       THREE.MathUtils.lerp(0.55, 0, u),
-      THREE.MathUtils.lerp(0.24, 0.14, u),
+      THREE.MathUtils.lerp(0.24, 0.15, u),
       THREE.MathUtils.lerp(0.32, 0.05, u)
     );
-    const coverOpen = smoothstep(0.35, 0.45, t);
+    const coverOpen = smoothstep(0.31, 0.41, t);
     return { coverOpen, pageProgress: 0, phaseLabel: 'Membuka Sampul Hardcover' };
   }
 
-  // Phase 4 (0.46 - 0.88): Sequential lay-flat page turning across all 10 sheets (20 halaman)
+  // Phase 4 (0.42 - 0.88): Sequential turning across ALL pages (50 Hal Magnetic OR 20 Hal Flush-Mount)
   if (t < 0.88) {
-    const u = (t - 0.46) / 0.42;
-    const openScale = isPortraitFrame ? 1.58 : 1.08;
+    const u = (t - 0.42) / 0.46;
+    const openScale = (isPortraitFrame ? 1.58 : 1.08) * (isMagnetic ? 1.06 : 1.0);
     outCamPos.set(
       Math.sin(u * Math.PI * 1.4 - 0.35) * 1.15,
       (5.45 - Math.sin(u * Math.PI) * 0.45) * openScale,
       (3.65 - Math.sin(u * Math.PI) * 0.3) * openScale
     );
-    outLookAt.set(0, 0.14, 0.04);
+    outLookAt.set(0, 0.15, 0.04);
 
-    // Smooth cadence pausing subtly on each of the 10 spreads (9 leaf turns -> Sheet 10/10)
-    const maxSheetTurn = TOTAL_SHEETS - 1;
-    const rawStep = u * (maxSheetTurn + 0.6);
-    const leafIdx = Math.floor(rawStep);
-    const frac = rawStep - leafIdx;
-    const easedFrac = smoothstep(0.22, 0.88, frac);
-    const pageProgress = Math.min(maxSheetTurn, leafIdx + easedFrac);
+    const maxLeafTurn = spec.leafCount;
+    let pageProgress: number;
+    if (isMagnetic) {
+      // Smooth continuous flip rhythm across all 25 magnetic double-sided leaves (50 halaman)
+      const rawStep = u * (maxLeafTurn + 0.5);
+      const leafIdx = Math.floor(rawStep);
+      const frac = rawStep - leafIdx;
+      const easedFrac = smoothstep(0.12, 0.9, frac);
+      pageProgress = Math.min(maxLeafTurn, leafIdx + easedFrac);
+    } else {
+      const rawStep = u * (maxLeafTurn + 0.6);
+      const leafIdx = Math.floor(rawStep);
+      const frac = rawStep - leafIdx;
+      const easedFrac = smoothstep(0.22, 0.88, frac);
+      pageProgress = Math.min(maxLeafTurn, leafIdx + easedFrac);
+    }
 
-    const sheetNum = Math.min(TOTAL_SHEETS, Math.floor(pageProgress + 0.15) + 1);
     return {
       coverOpen: 1,
       pageProgress,
-      phaseLabel: `Sheet ${sheetNum}/${TOTAL_SHEETS} · Hal ${sheetNum * 2 - 1}–${sheetNum * 2}`,
+      phaseLabel: formatAlbumSpreadLabel(albumType, 1, pageProgress),
     };
   }
 
-  // Phase 5 (0.88 - 1.00): Close the Back Cover completely over the 10-sheet block
+  // Phase 5 (0.88 - 1.00): Close the Back Cover completely over the full page block
   const u = smoothstep(0.88, 1.0, t);
-  const openScale = isPortraitFrame ? 1.58 : 1.08;
+  const openScale = (isPortraitFrame ? 1.58 : 1.08) * (isMagnetic ? 1.06 : 1.0);
   const endAngle = -0.35;
   const endRadius = 4.2 * distScale;
 
@@ -222,10 +249,10 @@ function evaluateChoreography(
     THREE.MathUtils.lerp(5.3 * openScale, 4.5, u),
     THREE.MathUtils.lerp(3.55 * openScale, Math.cos(endAngle) * endRadius, u)
   );
-  outLookAt.set(0.02 * u, 0.14, 0.02 * u);
+  outLookAt.set(0.02 * u, 0.16, 0.02 * u);
 
   const closeBackU = smoothstep(0.88, 0.96, t);
-  const pageProgress = (TOTAL_SHEETS - 1) + closeBackU; // 9 -> 10 (Back Cover closes 100%)
+  const pageProgress = spec.leafCount + closeBackU;
 
   return {
     coverOpen: 1,
@@ -341,12 +368,37 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
     const userControllingRef = useRef(false);
     const lastUiTickRef = useRef(0);
     const loadedCustomImagesRef = useRef<HTMLImageElement[]>([]);
+    const poseRef = useRef({ coverOpen: 0, pageProg: 0 });
 
     // Recording refs
     const recorderRef = useRef<MediaRecorder | null>(null);
     const recordCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const recordAspectRef = useRef<'16:9' | '9:16'>('9:16');
     const recordChunksRef = useRef<Blob[]>([]);
+
+    // Rebuild 3D album rig cleanly when switching between Magnetic 30x30 (50 hal) and Lay-Flat 34x25 (20 hal)
+    useEffect(() => {
+      const scene = sceneRef.current;
+      const renderer = rendererRef.current;
+      const existing = rigRef.current;
+      if (!scene || !renderer || !existing) return;
+      if (existing.albumType === props.albumConfig.albumType) return;
+
+      const maxAniso = renderer.capabilities.getMaxAnisotropy();
+      scene.remove(existing.root);
+      existing.dispose();
+
+      const nextRig = createWeddingAlbumRig(
+        propsRef.current.albumConfig,
+        maxAniso,
+        loadedCustomImagesRef.current
+      );
+      const clampedPage = Math.min(poseRef.current.pageProg, nextRig.maxPageProgress);
+      poseRef.current.pageProg = clampedPage;
+      nextRig.setPose(poseRef.current.coverOpen, clampedPage);
+      scene.add(nextRig.root);
+      rigRef.current = nextRig;
+    }, [props.albumConfig.albumType]);
 
     // Load user custom inner photos whenever URLs change
     useEffect(() => {
@@ -390,6 +442,8 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
       props.albumConfig.coverThemeId,
       props.albumConfig.foilFinish,
       props.albumConfig.cornerFinish,
+      props.albumConfig.collageStyle,
+      props.albumConfig.collageSeed,
     ]);
 
     // Update studio environment theme (Sunlit Oak Wood, Artisan Green Mat, Travertine Stone, Smoked Walnut)
@@ -552,19 +606,19 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
         renderer.render(scene, camera);
 
         if (aspect === 'free') {
-          return renderer.domElement.toDataURL('image/jpeg', 0.92);
+          return renderer.domElement.toDataURL('image/png');
         }
 
         const outCanvas = document.createElement('canvas');
-        outCanvas.width = aspect === '9:16' ? 720 : 1280;
-        outCanvas.height = aspect === '9:16' ? 1280 : 720;
+        outCanvas.width = aspect === '9:16' ? 1080 : 1920;
+        outCanvas.height = aspect === '9:16' ? 1920 : 1080;
         compositePromoFrame(
           renderer.domElement,
           outCanvas,
-          { ...propsRef.current.promoOverlay, enabled: false },
+          propsRef.current.promoOverlay,
           aspect
         );
-        return outCanvas.toDataURL('image/jpeg', 0.92);
+        return outCanvas.toDataURL('image/png');
       },
 
       startRecording: (aspect) => {
@@ -696,9 +750,9 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
       roomEnv.dispose();
       pmremGenerator.dispose();
 
-      // Perspective camera (steep editorial product angle filling 100% of frame with sunlit tabletop)
+      // Perspective camera: crisp straight-on flat-lay overhead showcase matching default opening standard
       const camera = new THREE.PerspectiveCamera(34, width / height, 0.1, 100);
-      camera.position.set(-1.7, 4.65, 3.85);
+      camera.position.set(0, 6.15, 0.68);
       cameraRef.current = camera;
 
       // OrbitControls
@@ -708,7 +762,7 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
       controls.minDistance = 2.0;
       controls.maxDistance = 13.0;
       controls.maxPolarAngle = Math.PI * 0.485;
-      controls.target.set(0, 0.14, 0);
+      controls.target.set(0, 0.16, 0);
       controls.update();
       controlsRef.current = controls;
 
@@ -804,15 +858,19 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
       };
 
       // --- COMPOSITE 3D WEDDING ALBUM MODEL ---
-      const albumRig = createWeddingAlbumRig(propsRef.current.albumConfig, maxAniso);
-      scene.add(albumRig.root);
-      rigRef.current = albumRig;
+      const initialRig = createWeddingAlbumRig(
+        propsRef.current.albumConfig,
+        maxAniso,
+        loadedCustomImagesRef.current
+      );
+      scene.add(initialRig.root);
+      rigRef.current = initialRig;
 
       // Re-draw cover canvas once Google Fonts ("Great Vibes") finishes loading
       let mounted = true;
       document.fonts?.ready.then(() => {
         if (!mounted) return;
-        albumRig.updateConfig(propsRef.current.albumConfig, loadedCustomImagesRef.current);
+        rigRef.current?.updateConfig(propsRef.current.albumConfig, loadedCustomImagesRef.current);
       });
 
       // Pre-warm shaders on GPU devices
@@ -835,8 +893,6 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
       // --- RENDER LOOP (GPU rAF vs Software WebGL fence-synced pacing) ---
       let frameId = 0;
       let lastTime = performance.now();
-      let currentCoverOpen = 0;
-      let currentPageProg = 0;
 
       const afterDraw = (cb: () => void) => {
         const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -862,16 +918,23 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
         lastTime = now;
 
         const p = propsRef.current;
+        const activeType = p.albumConfig.albumType;
+        const spec = ALBUM_TYPES[activeType];
 
         if (p.isPlaying && p.animationMode !== 'open') {
           const cycleSec =
-            p.animationMode === 'cinematic' ? CINEMATIC_CYCLE_SECONDS : 14;
+            p.animationMode === 'cinematic'
+              ? activeType === 'magnetic-30x30'
+                ? 28
+                : CINEMATIC_CYCLE_SECONDS
+              : 14;
           timelineRef.current =
             (timelineRef.current + (dt * p.playbackSpeed) / cycleSec) % 1;
         }
 
         const isPortraitFrame = p.aspectRatio === '9:16';
         const choreo = evaluateChoreography(
+          activeType,
           p.animationMode,
           timelineRef.current,
           isPortraitFrame,
@@ -883,24 +946,31 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
 
         // Smooth frame-rate independent damping for physical cover & page weight
         const dampLambda = isSoftwareGl ? 14 : 6.5;
-        currentCoverOpen = THREE.MathUtils.damp(
-          currentCoverOpen,
+        poseRef.current.coverOpen = THREE.MathUtils.damp(
+          poseRef.current.coverOpen,
           choreo.coverOpen,
           dampLambda,
           dt
         );
-        currentPageProg = THREE.MathUtils.damp(
-          currentPageProg,
+        poseRef.current.pageProg = THREE.MathUtils.damp(
+          poseRef.current.pageProg,
           choreo.pageProgress,
           dampLambda,
           dt
         );
-        albumRig.setPose(currentCoverOpen, currentPageProg);
+        rigRef.current?.setPose(poseRef.current.coverOpen, poseRef.current.pageProg);
 
-        // Expand crisp contact AO shadow width when open flat, and shrink cleanly when closed front OR closed back!
-        const backCloseFactor = THREE.MathUtils.clamp(currentPageProg - (TOTAL_SHEETS - 1), 0, 1);
-        const openFootprint = currentCoverOpen * (1 - backCloseFactor);
-        contactShadowMesh.scale.x = 1 + openFootprint * 0.94;
+        // Expand crisp contact AO shadow footprint dynamically for 30x30 square OR 34x25 landscape!
+        const backCloseFactor = THREE.MathUtils.clamp(
+          poseRef.current.pageProg - spec.leafCount,
+          0,
+          1
+        );
+        const openFootprint = poseRef.current.coverOpen * (1 - backCloseFactor);
+        const baseScaleX = spec.albumW / 3.4;
+        const baseScaleZ = spec.albumD / 2.5;
+        contactShadowMesh.scale.x = baseScaleX * (1 + openFootprint * 0.94);
+        contactShadowMesh.scale.z = baseScaleZ;
         contactShadowMesh.position.x = THREE.MathUtils.lerp(0.06, 0.04, openFootprint);
 
         // Gentle organic window-breeze sway on dappled botanical sunlight gobo
@@ -974,7 +1044,8 @@ export const AlbumStage = forwardRef<AlbumStageHandle, AlbumStageProps>(
           recorderRef.current.stop();
         }
 
-        albumRig.dispose();
+        rigRef.current?.dispose();
+        rigRef.current = null;
         tableTexDisposeRef.current?.();
         tableGeo.dispose();
         tableMat.dispose();

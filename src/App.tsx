@@ -23,10 +23,10 @@ export default function App() {
   const [studioTheme, setStudioTheme] = useState<StudioThemeId>('warm-wood');
   const [animationMode, setAnimationMode] = useState<AnimationMode>('cinematic');
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('free');
-  const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [timelineProgress, setTimelineProgress] = useState<number>(0);
-  const [phaseLabel, setPhaseLabel] = useState<string>('Orbit Pembuka & Sorotan Emas');
+  const [phaseLabel, setPhaseLabel] = useState<string>('Album Magnetic 30×30 · Tekstur Kulit');
 
   // Manual controls for 'open' inspection mode
   const [manualCoverOpen, setManualCoverOpen] = useState<number>(1);
@@ -165,11 +165,11 @@ export default function App() {
     if (!snap) return;
     const link = document.createElement('a');
     link.href = snap;
-    link.download = `lumiere-album-3d-${albumConfig.coupleNames.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'promo'}.jpg`;
+    link.download = `album-3d-${albumConfig.coupleNames.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'screenshot'}.png`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    showToast('Foto 3D berhasil disimpan.');
+    showToast('Screenshot album berhasil disimpan (.png).');
   }, [aspectRatio, albumConfig.coupleNames, showToast]);
 
   const handleSendSnapshotToAi = useCallback(() => {
@@ -323,9 +323,17 @@ export default function App() {
           aspectRatio={aspectRatio}
           onChangeAspectRatio={setAspectRatio}
           albumConfig={albumConfig}
-          onChangeAlbumConfig={(patch) =>
-            setAlbumConfig((prev) => ({ ...prev, ...patch }))
-          }
+          onChangeAlbumConfig={(patch) => {
+            if (patch.albumType && patch.albumType !== albumConfig.albumType) {
+              setManualPageProgress(0);
+              showToast(
+                patch.albumType === 'magnetic-30x30'
+                  ? 'Beralih ke Album Magnetic 30×30 (50 Halaman · 5 Foto 4R/hal).'
+                  : 'Beralih ke Album Lay-Flat 34×25 (10 Sheet / 20 Halaman).'
+              );
+            }
+            setAlbumConfig((prev) => ({ ...prev, ...patch }));
+          }}
           studioTheme={studioTheme}
           onChangeStudioTheme={setStudioTheme}
           promoOverlay={promoOverlay}

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import {
+  ALBUM_TYPES,
   AlbumConfig,
+  AlbumTypeId,
   CORNER_FINISHES,
   COVER_THEMES,
   FOIL_FINISHES,
@@ -10,53 +12,41 @@ import {
   LeatherPlainTextureSet,
   createFlushMountEdgeTexture,
   createFrontCoverTextures,
+  createMagneticCollagePageTexture,
+  createMagneticEdgeTexture,
   createPanoramicSpreadTextures,
   createPlainLeatherTextures,
 } from './albumTextures';
 
-export const TOTAL_SHEETS = 10; // 10 sheets = 20 pages (halaman)
-export const MAX_PAGE_PROGRESS = TOTAL_SHEETS; // 0..9 flips all 10 spreads (20 pages); 9..10 closes the Back Cover completely
+export const TOTAL_SHEETS = 10; // Flush-mount legacy constant (10 sheets = 20 pages)
+export const MAX_PAGE_PROGRESS = TOTAL_SHEETS;
 
 export interface AlbumRig {
   root: THREE.Group;
+  albumType: AlbumTypeId;
+  maxPageProgress: number;
   /**
-   * Smoothly sets the physical pose of the 10-sheet (20-page) true lay-flat flush-mount album.
-   * @param coverOpen 0 (closed front) to 1 (180-degree dead-flat flush-mount lay-flat spread)
-   * @param pageProgress 0 to 10 (0..9 turns all 9 rigid leaves across 10 spreads / 20 pages; 9..10 closes Back Cover)
+   * Smoothly sets the physical pose of the hardcover album (either 30x30 50-page Magnetic or 34x25 20-page Flush-Mount).
+   * @param coverOpen 0 (closed front) to 1 (180-degree open)
+   * @param pageProgress 0..maxPageProgress (flips all leaves, and the final +1 closes the Back Cover 180°)
    */
   setPose: (coverOpen: number, pageProgress: number) => void;
   updateConfig: (config: AlbumConfig, loadedImages: HTMLImageElement[]) => void;
   dispose: () => void;
 }
 
-// Physical dimensions matching the exact proportion of the reference flush-mount album (~1.36 : 1, thickness ~1:20)
-const ALBUM_W = 3.4;
-const ALBUM_D = 2.5;
-const BOARD_T = 0.036; // 3.6mm leather-wrapped hardcover board
-const LEAF_COUNT = TOTAL_SHEETS - 1; // 9 rigid flush-mount turning leaves
-const BOARD_COUNT = LEAF_COUNT + 2; // 11 rigid PVC-core boards: 1 front sheet + 9 leaves + 1 back sheet = 10 spreads (20 pages)
-const SHEET_T = 0.009; // 0.9mm authentic black-PVC-core flush-mount board
-const BLOCK_T = BOARD_COUNT * SHEET_T; // 0.099 (~10mm sleek 10-sheet block)
-const SPINE_W = BLOCK_T + BOARD_T; // 0.135 exact constant Hinge-A to Hinge-B spine board width
-const SPINE_OVERHANG = 0.05;
-const PAGE_W = ALBUM_W - SPINE_OVERHANG; // 3.35
-const PAGE_D = ALBUM_D - SPINE_OVERHANG * 2; // 2.40
-
-// Uniform subdivision for crisp rigid boards with ultra-subtle inertial micro-flex only mid-turn
-const SHEET_SEG_X = 16;
-
-interface RigidFlushSheet {
+interface RigidAlbumSheet {
   mesh: THREE.Mesh;
   geo: THREE.BoxGeometry;
   restX: Float32Array;
   restY: Float32Array;
   restZ: Float32Array;
   vertCount: number;
+  pageWidth: number;
 }
 
 /**
- * Builds a precision flush-fitting stamped metallic corner protector
- * matching the sleek silver corner caps on the reference album photo.
+ * Builds a precision flush-fitting stamped metallic corner protector.
  */
 function createCornerProtectorGeometry(
   armLength: number,
@@ -103,27 +93,60 @@ function easeInOutCubic(x: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
+const MAGNETIC_TAPER_LEN = 0.24; // Smooth spine-crease transition strictly inside the 2.4cm black binding margin (never bends photos!)
+const LAYFLAT_TAPER_LEN = 0.72; // Wide, silky ~7° natural curve so all 10 thick rigid PVC boards keep full 1.27cm stack thickness without any V-trench or kink!
+
 /**
- * Creates a rigid flush-mount PVC-core board anchored at x = 0 extending to x = +PAGE_W.
+ * Creates a rigid album sheet board anchored at x = 0 extending to x = +pageW,
+ * with extra segments concentrated in the inner spine transition zone [0, taperZoneLen]
+ * and proportionally remapped UVs so photos stay 100% undistorted.
  */
-function createRigidFlushSheet(
+function createRigidAlbumSheet(
   materials: THREE.Material[],
-  thickness: number
-): RigidFlushSheet {
-  const geo = new THREE.BoxGeometry(PAGE_W, thickness, PAGE_D, SHEET_SEG_X, 1, 1);
-  geo.translate(PAGE_W * 0.5, 0, 0);
+  pageW: number,
+  thickness: number,
+  pageD: number,
+  segX: number,
+  taperZoneLen: number
+): RigidAlbumSheet {
+  const geo = new THREE.BoxGeometry(pageW, thickness, pageD, segX, 1, 1);
+  geo.translate(pageW * 0.5, 0, 0);
 
   const posAttr = geo.attributes.position as THREE.BufferAttribute;
+  const normAttr = geo.attributes.normal as THREE.BufferAttribute;
+  const uvAttr = geo.attributes.uv as THREE.BufferAttribute;
   const vertCount = posAttr.count;
+
+  // Remap X coordinates so 65% of segments give a silky-smooth curve in [0, taperZoneLen]
+  const hingeSegs = Math.max(6, Math.round(segX * 0.65));
+  const flatSegs = Math.max(2, segX - hingeSegs);
+  const remapX = (origX: number): number => {
+    const t = THREE.MathUtils.clamp(origX / pageW, 0, 1);
+    const idx = t * segX;
+    if (idx <= hingeSegs) {
+      return (idx / hingeSegs) * taperZoneLen;
+    }
+    return taperZoneLen + ((idx - hingeSegs) / flatSegs) * (pageW - taperZoneLen);
+  };
+
   const restX = new Float32Array(vertCount);
   const restY = new Float32Array(vertCount);
   const restZ = new Float32Array(vertCount);
 
   for (let v = 0; v < vertCount; v++) {
-    restX[v] = posAttr.getX(v);
+    const newX = remapX(posAttr.getX(v));
+    posAttr.setX(v, newX);
+    restX[v] = newX;
     restY[v] = posAttr.getY(v);
     restZ[v] = posAttr.getZ(v);
+
+    // Keep top (+Y) and bottom (-Y) page face UVs 100% linear with physical X
+    if (Math.abs(normAttr.getY(v)) > 0.5) {
+      uvAttr.setX(v, newX / pageW);
+    }
   }
+  posAttr.needsUpdate = true;
+  uvAttr.needsUpdate = true;
 
   const mesh = new THREE.Mesh(geo, materials);
   mesh.castShadow = true;
@@ -136,20 +159,24 @@ function createRigidFlushSheet(
     restY,
     restZ,
     vertCount,
+    pageWidth: pageW,
   };
 }
 
 /**
- * Positions a dead-flat rigid flush-mount PVC board from anchor (ax, ay) at world angle `angle`.
- * When `midTurnFlex` is 0 (all resting spreads), the board is 100.000% mathematically flat —
- * ZERO paperback gutter curve, ZERO lipatan, ZERO distortion!
+ * Positions an album sheet with its binding edge (d = 0) permanently pinned at (ax, yAnchor).
+ * Inside [0, taperLen], the sheet smoothly lifts by `liftDelta` using an ease-out quadratic curve
+ * so every sheet preserves its full physical stack thickness across the open album while joining
+ * cleanly at the center spine crease.
  */
-function positionRigidFlushSheet(
-  sheet: RigidFlushSheet,
+function positionRigidAlbumSheet(
+  sheet: RigidAlbumSheet,
   ax: number,
-  ay: number,
+  yAnchor: number,
   angle: number,
-  midTurnFlex = 0
+  midTurnFlex = 0,
+  liftDelta = 0,
+  taperLen = MAGNETIC_TAPER_LEN
 ) {
   const cosA = Math.cos(angle);
   const sinA = Math.sin(angle);
@@ -160,35 +187,159 @@ function positionRigidFlushSheet(
   const rX = sheet.restX;
   const rY = sheet.restY;
   const rZ = sheet.restZ;
+  const pageW = sheet.pageWidth;
 
-  if (Math.abs(midTurnFlex) < 1e-5) {
+  const hasLift = Math.abs(liftDelta) > 1e-4;
+  const hasFlex = Math.abs(midTurnFlex) > 1e-5;
+
+  if (!hasLift && !hasFlex) {
     for (let v = 0; v < sheet.vertCount; v++) {
       const d = rX[v];
       const ry = rY[v];
       pos.setXYZ(
         v,
         ax + cosA * d + nx * ry,
-        ay + sinA * d + ny * ry,
+        yAnchor + sinA * d + ny * ry,
         rZ[v]
       );
     }
   } else {
-    // Ultra-subtle inertial micro-bow only while a heavy rigid PVC board sweeps through mid-air
+    const effTaperLen = hasLift
+      ? taperLen > MAGNETIC_TAPER_LEN + 0.05
+        ? taperLen // Lay-Flat: shared wide 7.2cm curve across all sheets guarantees strictly monotonic parallel stacking (ZERO overlap, FULL 1.27cm thickness!)
+        : Math.min(taperLen, Math.max(0.035, Math.abs(liftDelta) * 3.8))
+      : taperLen;
+
     for (let v = 0; v < sheet.vertCount; v++) {
       const d = rX[v];
-      const s = d / PAGE_W;
-      const bow = -midTurnFlex * s * s * PAGE_W;
-      const localAngle = angle + midTurnFlex * s * 1.4;
-      const lnx = -Math.sin(localAngle);
-      const lny = Math.cos(localAngle);
       const ry = rY[v];
-      pos.setXYZ(
-        v,
-        ax + cosA * d + nx * bow + lnx * ry,
-        ay + sinA * d + ny * bow + lny * ry,
-        rZ[v]
-      );
+
+      let liftY = 0;
+      let dLiftDd = 0;
+      if (hasLift) {
+        if (d < effTaperLen) {
+          const u = d / effTaperLen;
+          liftY = liftDelta * u * (2 - u);
+          dLiftDd = (liftDelta * 2 * (1 - u)) / effTaperLen;
+        } else {
+          liftY = liftDelta;
+        }
+      }
+
+      let bow = 0;
+      let dBowDd = 0;
+      if (hasFlex) {
+        const f = d / pageW;
+        bow = -midTurnFlex * f * f * pageW;
+        dBowDd = -2 * midTurnFlex * f;
+      }
+
+      const bx = ax + cosA * d + nx * bow;
+      const by = yAnchor + sinA * d + ny * bow + liftY;
+
+      const tx = cosA + nx * dBowDd;
+      const ty = sinA + ny * dBowDd + dLiftDd;
+      const invLen = 1 / Math.sqrt(tx * tx + ty * ty);
+      let lnx = -ty * invLen;
+      let lny = tx * invLen;
+
+      // Keep the d = 0 binding edge strictly aligned with (nx, ny) so left & right lay-flat pages join flush with 0.000mm gap or overlap
+      if (hasLift && d < 0.02) {
+        const seamBlend = d / 0.02;
+        lnx = nx + (lnx - nx) * seamBlend;
+        lny = ny + (lny - ny) * seamBlend;
+      }
+
+      pos.setXYZ(v, bx + lnx * ry, by + lny * ry, rZ[v]);
     }
+  }
+
+  pos.needsUpdate = true;
+  sheet.geo.computeVertexNormals();
+}
+
+/**
+ * Positions cover-mounted Lay-Flat end sheets (frontSheet / backSheet) with their inner crease (d = 0)
+ * locked to Leaf 0 / Leaf 8 while guaranteeing zero intersection with the cover board or spine board
+ * at every opening angle from 0° to 180°.
+ */
+function positionCoverMountedSheet(
+  sheet: RigidAlbumSheet,
+  ax: number,
+  yAnchor: number,
+  angle: number,
+  coverOriginX: number,
+  coverOriginY: number,
+  coverDirAngle: number,
+  isFrontCover: boolean,
+  spineOriginX: number,
+  spineOriginY: number,
+  spineRz: number,
+  spineW: number,
+  minClearance: number
+) {
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  const nx = -sinA;
+  const ny = cosA;
+
+  // Cover board tangent & visible-side normal (points toward the glued photo sheet at ALL angles 0°..180°)
+  const cTx = Math.cos(coverDirAngle);
+  const cTy = Math.sin(coverDirAngle);
+  const cNx = isFrontCover ? Math.sin(coverDirAngle) : -Math.sin(coverDirAngle);
+  const cNy = isFrontCover ? -Math.cos(coverDirAngle) : Math.cos(coverDirAngle);
+
+  // Spine board tangent (Hinge A -> Hinge B runs from 0 to -spineW) & visible-side (+Y local) normal
+  const sTx = Math.cos(spineRz);
+  const sTy = Math.sin(spineRz);
+  const sNx = -Math.sin(spineRz);
+  const sNy = Math.cos(spineRz);
+
+  const pos = sheet.geo.attributes.position as THREE.BufferAttribute;
+  const rX = sheet.restX;
+  const rY = sheet.restY;
+  const rZ = sheet.restZ;
+
+  for (let v = 0; v < sheet.vertCount; v++) {
+    const d = rX[v];
+    const ry = rY[v];
+
+    let bx = ax + cosA * d;
+    let by = yAnchor + sinA * d;
+
+    if (d > 1e-4) {
+      // Smoothly ramp clearance away from d = 0 so the crease stays 100% flush with Leaf 0 / Leaf 8
+      const rootBlend = THREE.MathUtils.smoothstep(d, 0.0, 0.06);
+
+      // 1. Guarantee clearance above spine board inside surface
+      const dxS = bx - spineOriginX;
+      const dyS = by - spineOriginY;
+      const alongSpine = dxS * sTx + dyS * sTy;
+      if (alongSpine >= -spineW - 0.03 && alongSpine <= 0.03) {
+        const distSpine = dxS * sNx + dyS * sNy;
+        if (distSpine < minClearance) {
+          const push = (minClearance - distSpine) * rootBlend;
+          bx += sNx * push;
+          by += sNy * push;
+        }
+      }
+
+      // 2. Guarantee clearance above cover board inside surface (prevents endpaperMat from ever slicing through photos!)
+      const dxC = bx - coverOriginX;
+      const dyC = by - coverOriginY;
+      const alongCover = dxC * cTx + dyC * cTy;
+      if (alongCover > -0.025) {
+        const coverBlend = THREE.MathUtils.smoothstep(alongCover, -0.025, 0.035) * rootBlend;
+        const distCover = dxC * cNx + dyC * cNy;
+        if (distCover < minClearance) {
+          const push = (minClearance - distCover) * coverBlend;
+          bx += cNx * push;
+          by += cNy * push;
+        }
+      }
+    }
+
+    pos.setXYZ(v, bx + nx * ry, by + ny * ry, rZ[v]);
   }
 
   pos.needsUpdate = true;
@@ -197,10 +348,32 @@ function positionRigidFlushSheet(
 
 export function createWeddingAlbumRig(
   initialConfig: AlbumConfig,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  initialImages: HTMLImageElement[] = []
 ): AlbumRig {
+  const albumType = initialConfig.albumType;
+  const spec = ALBUM_TYPES[albumType];
+  const isMagnetic = albumType === 'magnetic-30x30';
+
+  // Physical dimensions & realistic board stack geometry per album edition
+  const ALBUM_W = spec.albumW; // 3.0 (30x30cm square) or 3.4 (34x25cm landscape)
+  const ALBUM_D = spec.albumD; // 3.0 or 2.5
+  const BOARD_T = 0.036; // 3.6mm leather-wrapped hardcover board
+  const LEAF_COUNT = spec.leafCount; // 25 double-sided magnetic leaves (50 pages) OR 9 flush-mount leaves (20 pages)
+  const MOUNTED_COVER_BOARDS = isMagnetic ? 0 : 2; // Flush-mount has frontSheet & backSheet; Magnetic has endpapers
+  const BOARD_COUNT = LEAF_COUNT + MOUNTED_COVER_BOARDS; // 25 for magnetic, 11 for flush-mount
+  const SHEET_T = isMagnetic ? 0.0056 : 0.0115; // 0.56mm magnetic sheet (1.4cm 50-hal block) OR 1.15mm rigid flush-mount PVC board (1.27cm 10-sheet block!)
+  const BLOCK_T = BOARD_COUNT * SHEET_T; // 0.140 (50-page magnetic) OR 0.1265 (20-page flush-mount)
+  const SPINE_W = BLOCK_T + BOARD_T; // 0.176 OR 0.1625 exact Hinge-A to Hinge-B width
+  const SPINE_OVERHANG = isMagnetic ? 0.06 : 0.05;
+  const PAGE_W = ALBUM_W - SPINE_OVERHANG; // 2.94 OR 3.35
+  const PAGE_D = ALBUM_D - 0.1; // 2.90 OR 2.40
+  const TAPER_ZONE_LEN = isMagnetic ? MAGNETIC_TAPER_LEN : LAYFLAT_TAPER_LEN;
+  const SHEET_SEG_X = isMagnetic ? 16 : 20; // Silky-smooth spine transition segments + dead-flat photo area
+  const MAX_PROG = spec.maxPageProgress; // 26 for magnetic, 10 for flush-mount
+
   const root = new THREE.Group();
-  root.name = 'WeddingAlbumRoot';
+  root.name = isMagnetic ? 'MagneticAlbum30x30Root' : 'WeddingAlbumRoot';
 
   const disposableGeometries: THREE.BufferGeometry[] = [];
   const disposableMaterials: THREE.Material[] = [];
@@ -220,7 +393,9 @@ export function createWeddingAlbumRig(
     initialConfig.coverThemeId,
     maxAnisotropy
   );
-  const edgeTextures = createFlushMountEdgeTexture(maxAnisotropy);
+  const edgeTextures = isMagnetic
+    ? createMagneticEdgeTexture(maxAnisotropy)
+    : createFlushMountEdgeTexture(maxAnisotropy);
 
   const initialTheme =
     COVER_THEMES.find((t) => t.id === initialConfig.coverThemeId) ?? COVER_THEMES[0];
@@ -230,7 +405,6 @@ export function createWeddingAlbumRig(
     FOIL_FINISHES.find((f) => f.id === initialConfig.foilFinish) ?? FOIL_FINISHES[0];
 
   // --- PBR MATERIALS (CALIBRATED STUDIO REALISM) ---
-
   const frontTopMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: 0xffffff,
@@ -266,13 +440,19 @@ export function createWeddingAlbumRig(
     })
   );
 
-  const endpaperMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: new THREE.Color(initialTheme.endpaperHex),
-      roughness: 0.92,
-      metalness: 0.0,
-      envMapIntensity: 0.4,
-    })
+  const endpaperMat: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial = trackMat(
+    isMagnetic
+      ? new THREE.MeshBasicMaterial({
+          color: new THREE.Color('#131211'),
+          toneMapped: false,
+          fog: false,
+        })
+      : new THREE.MeshStandardMaterial({
+          color: new THREE.Color(initialTheme.endpaperHex),
+          roughness: 0.9,
+          metalness: 0.0,
+          envMapIntensity: 0.38,
+        })
   );
 
   const cornerMetalMat = trackMat(
@@ -291,8 +471,8 @@ export function createWeddingAlbumRig(
     new THREE.MeshStandardMaterial({
       map: edgeTextures.map,
       bumpMap: edgeTextures.bumpMap,
-      bumpScale: 0.008,
-      roughness: 0.72,
+      bumpScale: isMagnetic ? 0.005 : 0.008,
+      roughness: isMagnetic ? 0.56 : 0.72,
       metalness: 0.04,
       envMapIntensity: 0.35,
     })
@@ -300,48 +480,80 @@ export function createWeddingAlbumRig(
 
   const innerSeamMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xd8d2c8,
-      roughness: 0.72,
+      color: isMagnetic ? 0x131211 : 0xeae6df,
+      roughness: 0.76,
       metalness: 0.0,
+      visible: isMagnetic, // Hide vertical seam end-cap on Lay-Flat so zero dark seam pixels ever bleed through the panoramic center join
     })
   );
 
-  // 10 Seamless Panoramic "Album Sambung" Spread Materials (= 20 Halaman)
-  const pageMats: THREE.MeshStandardMaterial[] = [];
-  for (let s = 0; s < TOTAL_SHEETS; s++) {
-    const pair = createPanoramicSpreadTextures(
-      s,
-      initialConfig.coupleNames,
-      initialFoil.primaryHex,
-      maxAnisotropy,
-      []
-    );
-    pageTextures.push(pair.leftTex, pair.rightTex);
-    pageMats.push(
-      trackMat(
-        new THREE.MeshStandardMaterial({
-          map: pair.leftTex,
-          roughness: 0.64,
-          metalness: 0.0,
-          envMapIntensity: 0.35,
-        })
-      ),
-      trackMat(
-        new THREE.MeshStandardMaterial({
-          map: pair.rightTex,
-          roughness: 0.64,
-          metalness: 0.0,
-          envMapIntensity: 0.35,
-        })
-      )
-    );
+  // --- PAGE MATERIALS (100% PURE TRUE-COLOR sRGB, ZERO 3D LIGHT TINT / ZERO ACES OVEREXPOSURE FILTER!) ---
+  const pageMats: THREE.MeshBasicMaterial[] = [];
+
+  if (isMagnetic) {
+    // 50 Individual Luxury Black Magnetic Collage Pages (Hal 1..50) — exact original photo color, zero filter!
+    for (let p = 1; p <= spec.totalPages; p++) {
+      const isBackFace = p % 2 === 0; // Even pages (2, 4, ..., 50) sit on -Y face and read upright when flipped left
+      const tex = createMagneticCollagePageTexture(
+        p,
+        isBackFace,
+        initialConfig.coupleNames,
+        maxAnisotropy,
+        initialImages,
+        initialConfig.collageStyle,
+        initialConfig.collageSeed
+      );
+      pageTextures.push(tex);
+      pageMats.push(
+        trackMat(
+          new THREE.MeshBasicMaterial({
+            map: tex,
+            color: 0xffffff,
+            toneMapped: false,
+            fog: false,
+          })
+        )
+      );
+    }
+  } else {
+    // 10 Seamless Panoramic "Album Sambung" Spreads (= 20 Halaman) — exact original photo color, zero filter!
+    for (let s = 0; s < TOTAL_SHEETS; s++) {
+      const pair = createPanoramicSpreadTextures(
+        s,
+        initialConfig.coupleNames,
+        initialFoil.primaryHex,
+        maxAnisotropy,
+        initialImages,
+        initialConfig.collageStyle,
+        initialConfig.collageSeed
+      );
+      pageTextures.push(pair.leftTex, pair.rightTex);
+      pageMats.push(
+        trackMat(
+          new THREE.MeshBasicMaterial({
+            map: pair.leftTex,
+            color: 0xffffff,
+            toneMapped: false,
+            fog: false,
+          })
+        ),
+        trackMat(
+          new THREE.MeshBasicMaterial({
+            map: pair.rightTex,
+            color: 0xffffff,
+            toneMapped: false,
+            fog: false,
+          })
+        )
+      );
+    }
   }
 
-  // --- REAL 3-PIECE ARTICULATED HOLLOW-BACK FLUSH-MOUNT HARDCOVER CASE ---
+  // --- REAL 3-PIECE ARTICULATED HOLLOW-BACK HARDCOVER CASE ---
   const bookBody = new THREE.Group();
   root.add(bookBody);
 
-  const cornerArmLength = 0.21;
+  const cornerArmLength = isMagnetic ? 0.22 : 0.21;
   const cornerGeo = trackGeo(createCornerProtectorGeometry(cornerArmLength, BOARD_T));
 
   const createCornerCap = (isBottomEdge: boolean, yCenter: number, xEdge: number) => {
@@ -358,7 +570,7 @@ export function createWeddingAlbumRig(
     return cap;
   };
 
-  // 1. BACK COVER BOARD (pivoted at Hinge A — outer-right edge ALWAYS rests on table y = 0!)
+  // 1. BACK COVER BOARD (pivoted at Hinge A — outer-right edge rests on table y = 0)
   const backCoverPivot = new THREE.Group();
   bookBody.add(backCoverPivot);
 
@@ -397,8 +609,9 @@ export function createWeddingAlbumRig(
   spineBoardMesh.receiveShadow = true;
   spinePivot.add(spineBoardMesh);
 
-  // Smooth rounded leather hinge cylinders along Hinge A (0) and Hinge B (-SPINE_W)
-  const hingeCylGeo = trackGeo(new THREE.CylinderGeometry(BOARD_T * 0.5, BOARD_T * 0.5, ALBUM_D, 16));
+  const hingeCylGeo = trackGeo(
+    new THREE.CylinderGeometry(BOARD_T * 0.5, BOARD_T * 0.5, ALBUM_D, 16)
+  );
   hingeCylGeo.rotateX(Math.PI / 2);
   const hingeAMesh = new THREE.Mesh(hingeCylGeo, plainLeatherMat);
   hingeAMesh.castShadow = true;
@@ -411,7 +624,7 @@ export function createWeddingAlbumRig(
   hingeBMesh.receiveShadow = true;
   spinePivot.add(hingeBMesh);
 
-  // 3. FRONT COVER BOARD (child of spinePivot at Hinge B — outer-left edge ALWAYS rests on table y = 0!)
+  // 3. FRONT COVER BOARD (child of spinePivot at Hinge B — outer-left edge rests on table y = 0)
   const frontCoverPivot = new THREE.Group();
   frontCoverPivot.position.set(-SPINE_W, 0, 0);
   spinePivot.add(frontCoverPivot);
@@ -434,69 +647,94 @@ export function createWeddingAlbumRig(
   frontCoverMesh.add(createCornerCap(false, 0, ALBUM_W * 0.5));
   frontCoverMesh.add(createCornerCap(true, 0, ALBUM_W * 0.5));
 
-  // --- 10-SHEET (20-PAGE) TRUE LAY-FLAT RIGID PVC-CORE FLUSH-MOUNT PAGE BLOCK ---
+  // --- PAGE BLOCK ---
   const pageBlockGroup = new THREE.Group();
   bookBody.add(pageBlockGroup);
 
-  // Back Mounted Sheet (idx = 10 -> Sheet 10 Right = Halaman 20 -> pageMats[19])
-  const backSheet = createRigidFlushSheet(
-    [
-      pageEdgeMat,
-      innerSeamMat,
-      pageMats[TOTAL_SHEETS * 2 - 1],
-      endpaperMat,
-      pageEdgeMat,
-      pageEdgeMat,
-    ],
-    SHEET_T * 0.96
-  );
-  trackGeo(backSheet.geo);
-  pageBlockGroup.add(backSheet.mesh);
+  let backSheet: RigidAlbumSheet | null = null;
+  let frontSheet: RigidAlbumSheet | null = null;
+  const leaves: RigidAlbumSheet[] = [];
 
-  // 9 Rigid Flush-Mount Turning Leaves (idx = 1..9, separating Sheet 1 .. Sheet 10)
-  const leaves: RigidFlushSheet[] = [];
-  for (let i = 0; i < LEAF_COUNT; i++) {
-    const topMat = pageMats[1 + i * 2];
-    const bottomMat = pageMats[2 + i * 2];
-    const leaf = createRigidFlushSheet(
+  if (isMagnetic) {
+    // 25 Double-Sided Rigid Magnetic Leaves (Leaf i: +Y = Hal 2i+1, -Y = Hal 2i+2 -> 50 Pages total!)
+    for (let i = 0; i < LEAF_COUNT; i++) {
+      const topMat = pageMats[i * 2]; // Odd page (1, 3, ..., 49)
+      const bottomMat = pageMats[i * 2 + 1]; // Even page (2, 4, ..., 50)
+      const leaf = createRigidAlbumSheet(
+        [pageEdgeMat, innerSeamMat, topMat, bottomMat, pageEdgeMat, pageEdgeMat],
+        PAGE_W,
+        SHEET_T * 0.94,
+        PAGE_D,
+        SHEET_SEG_X,
+        TAPER_ZONE_LEN
+      );
+      trackGeo(leaf.geo);
+      pageBlockGroup.add(leaf.mesh);
+      leaves.push(leaf);
+    }
+  } else {
+    // Flush-Mount: Back Mounted Sheet + 9 Rigid Turning Leaves + Front Mounted Sheet (= 10 Spreads / 20 Pages)
+    backSheet = createRigidAlbumSheet(
       [
         pageEdgeMat,
         innerSeamMat,
-        topMat,
-        bottomMat,
+        pageMats[TOTAL_SHEETS * 2 - 1],
+        endpaperMat,
         pageEdgeMat,
         pageEdgeMat,
       ],
-      SHEET_T * 0.96
+      PAGE_W,
+      SHEET_T * 0.96,
+      PAGE_D,
+      SHEET_SEG_X,
+      TAPER_ZONE_LEN
     );
-    trackGeo(leaf.geo);
-    pageBlockGroup.add(leaf.mesh);
-    leaves.push(leaf);
-  }
+    trackGeo(backSheet.geo);
+    pageBlockGroup.add(backSheet.mesh);
 
-  // Front Mounted Sheet (idx = 0 -> Sheet 1 Left = Halaman 1 -> pageMats[0] on -Y)
-  const frontSheet = createRigidFlushSheet(
-    [
-      pageEdgeMat,
-      innerSeamMat,
-      endpaperMat,
-      pageMats[0],
-      pageEdgeMat,
-      pageEdgeMat,
-    ],
-    SHEET_T * 0.96
-  );
-  trackGeo(frontSheet.geo);
-  pageBlockGroup.add(frontSheet.mesh);
+    for (let i = 0; i < LEAF_COUNT; i++) {
+      const topMat = pageMats[1 + i * 2];
+      const bottomMat = pageMats[2 + i * 2];
+      const leaf = createRigidAlbumSheet(
+        [pageEdgeMat, innerSeamMat, topMat, bottomMat, pageEdgeMat, pageEdgeMat],
+        PAGE_W,
+        SHEET_T * 0.96,
+        PAGE_D,
+        SHEET_SEG_X,
+        TAPER_ZONE_LEN
+      );
+      trackGeo(leaf.geo);
+      pageBlockGroup.add(leaf.mesh);
+      leaves.push(leaf);
+    }
+
+    frontSheet = createRigidAlbumSheet(
+      [
+        pageEdgeMat,
+        innerSeamMat,
+        endpaperMat,
+        pageMats[0],
+        pageEdgeMat,
+        pageEdgeMat,
+      ],
+      PAGE_W,
+      SHEET_T * 0.96,
+      PAGE_D,
+      SHEET_SEG_X,
+      TAPER_ZONE_LEN
+    );
+    trackGeo(frontSheet.geo);
+    pageBlockGroup.add(frontSheet.mesh);
+  }
 
   const tTurns = new Float32Array(LEAF_COUNT);
   let lastCoverKey = -1;
   let lastPageKey = -1;
 
-  // --- TRUE LAY-FLAT FLUSH-MOUNT KINEMATICS (FRONT CLOSED -> 10 SHEETS / 20 PAGES -> BACK CLOSED) ---
+  // --- GROUNDED FLAT-HARDCOVER KINEMATICS (ZERO SPINE NOTCH, ZERO FLOATING COVER) ---
   const setPose = (coverOpenRaw: number, pageProgressRaw: number) => {
     const coverOpen = THREE.MathUtils.clamp(coverOpenRaw, 0, 1);
-    const pageProgress = THREE.MathUtils.clamp(pageProgressRaw, 0, MAX_PAGE_PROGRESS);
+    const pageProgress = THREE.MathUtils.clamp(pageProgressRaw, 0, MAX_PROG);
 
     const cKey = Math.round(coverOpen * 10000);
     const pKey = Math.round(pageProgress * 10000);
@@ -504,158 +742,213 @@ export function createWeddingAlbumRig(
     lastCoverKey = cKey;
     lastPageKey = pKey;
 
-    // 1. Clean single easing: 50% coverOpen ≈ 90° open
-    const frontOpen = easeInOutCubic(coverOpen);
-    const spineOpen = easeInOutCubic(Math.max(0, (coverOpen - 0.14) / 0.86));
-    const pageGate = THREE.MathUtils.smoothstep(coverOpen, 0.78, 0.98);
+    // 1. Natural opening & closing cadence: cover lifts first, spine lays flat cleanly before cover finishes flattening
+    const coverEff = THREE.MathUtils.clamp(coverOpen / 0.98, 0, 1);
+    const frontOpen = easeInOutCubic(coverEff);
+    const spineOpen = easeInOutCubic(Math.max(0, (coverEff - 0.16) / 0.62));
+    const pageGate = THREE.MathUtils.smoothstep(coverEff, 0.78, 0.98);
 
-    // Back-cover closing phase (pageProgress 9 -> 10) mirrors opening the front cover
-    const backClose = THREE.MathUtils.clamp(pageProgress - LEAF_COUNT, 0, 1) * pageGate;
+    // Dead-zone (0.05) keeps Spread 10/10 & Hal 50/50 100% flat before back cover begins closing,
+    // and spineBackClose follows AFTER backSwing so the spine board NEVER pokes up through the center spread!
+    const backClose =
+      THREE.MathUtils.clamp((pageProgress - LEAF_COUNT - 0.05) / 0.95, 0, 1) * pageGate;
     const backSwing = easeInOutCubic(backClose);
-    const spineBackClose = easeInOutCubic(Math.min(1, backClose / 0.86));
+    const spineBackClose = easeInOutCubic(Math.max(0, (backClose - 0.36) / 0.64));
 
-    // 2. Count exact rigid boards on Left vs Right stacks (always sums to 11 boards = 10 spreads / 20 pages)
-    let turnedCount = 0;
-    for (let i = 0; i < LEAF_COUNT; i++) {
-      const t = easeInOutCubic(THREE.MathUtils.clamp(Math.max(0, pageProgress - i) * pageGate, 0, 1));
-      tTurns[i] = t;
-      turnedCount += t;
-    }
-
-    const leftBoards = 1 + turnedCount; // 1..10
-    const rightBoards = BOARD_COUNT - leftBoards; // 10..1
-
-    const hLeft = BOARD_T + leftBoards * SHEET_T;
-    const hRight = BOARD_T + rightBoards * SHEET_T;
-    const ySeam = Math.max(hLeft, hRight); // Top coplanar panoramic spread elevation at x = seamX
-
-    // Thicker side sits 100% flat on table (0°); thinner side rests its outer edge on table y = 0 (<= 1.3° gentle slope)
-    const liftL = Math.max(0, ySeam - hLeft) * spineOpen;
-    const liftR = Math.max(0, ySeam - hRight) * spineOpen;
-    const dyEst = liftL - liftR;
-    const dxEst = Math.sqrt(Math.max(0.0001, SPINE_W * SPINE_W - dyEst * dyEst));
-    const biasMid = THREE.MathUtils.smoothstep(leftBoards, 4.5, 6.5);
-
-    const aAlong = biasMid * dxEst;
-    const bAlong = (1 - biasMid) * dxEst;
-
-    const tiltL = Math.asin(THREE.MathUtils.clamp(liftL / (ALBUM_W + bAlong), 0, 0.25));
-    const tiltR = Math.asin(THREE.MathUtils.clamp(liftR / (ALBUM_W + aAlong), 0, 0.25));
-    const cosL = Math.cos(tiltL);
-    const sinL = Math.sin(tiltL);
-    const cosR = Math.cos(tiltR);
-    const sinR = Math.sin(tiltR);
-
-    // Active center crease glides cleanly from closed front (+0.022) -> open (0) -> closed back (-0.022)
-    const closedEdgeX = BOARD_T * 0.5 + 0.004;
-    const seamX = (1 - spineOpen) * closedEdgeX - spineBackClose * closedEdgeX;
-
-    // 3. EXACT 3-PIECE HARDCOVER CASE LINKAGE (ZERO DISCONNECTION, CONSTANT SPINE_W!)
-    const dBack = hRight - BOARD_T * 0.5;
-    const xAOpen = (aAlong * cosR - dBack * sinR) * spineOpen;
-    const yAOpen = ySeam - aAlong * sinR - dBack * cosR;
-
-    const dFront = hLeft - BOARD_T * 0.5;
-    const yBOpen = ySeam - bAlong * sinL - dFront * cosL;
-    const dyOpen = THREE.MathUtils.clamp(yBOpen - yAOpen, -SPINE_W * 0.96, SPINE_W * 0.96);
-    const dxOpen = Math.sqrt(Math.max(0.0001, SPINE_W * SPINE_W - dyOpen * dyOpen));
-    const spineRzOpen = Math.atan2(-dyOpen, dxOpen);
-    const spineRzMid = THREE.MathUtils.lerp(-Math.PI * 0.5, spineRzOpen, spineOpen);
-
-    // When closing Back Cover (pageProgress 9..10), Hinge B stays grounded while Spine pivots cleanly up to +90°
-    const xBBase = xAOpen - SPINE_W * Math.cos(spineRzMid);
-    const yBBase = yAOpen - SPINE_W * Math.sin(spineRzMid);
+    // 2. 3-PIECE HARDCOVER CASE LINKAGE:
+    //    When open (spineOpen = 1, spineBackClose = 0), Back Cover + Spine + Front Cover ALL rest 100% flat on y = 0!
+    //    Zero floating ramp, zero hollow triangle under cover, zero center "cuil" notch!
+    const spineRzMid = THREE.MathUtils.lerp(-Math.PI * 0.5, 0, spineOpen);
+    const xBBase = -SPINE_W * Math.cos(spineRzMid);
+    const yBBase = BOARD_T * 0.5 - SPINE_W * Math.sin(spineRzMid);
     const spineRz = THREE.MathUtils.lerp(spineRzMid, Math.PI * 0.5, spineBackClose);
 
     const xA = xBBase + SPINE_W * Math.cos(spineRz);
     const yA = yBBase + SPINE_W * Math.sin(spineRz);
 
-    // Position Back Cover at Hinge A (open -tiltR -> swings smoothly to 180° closed on top of stack!)
-    const backDirAngle = THREE.MathUtils.lerp(-tiltR, Math.PI, backSwing);
+    const backDirAngle = backSwing * Math.PI;
     backCoverPivot.position.set(xA, yA, 0);
     backCoverPivot.rotation.z = backDirAngle;
 
-    // Position Continuous Leather Spine Board from Hinge A to Hinge B
     spinePivot.position.set(xA, yA, 0);
     spinePivot.rotation.z = spineRz;
 
-    // Position Front Cover at Hinge B (stays locked flat on table while Back Cover closes!)
-    const frontDirAngle = frontOpen * (Math.PI + tiltL);
+    const frontDirAngle = frontOpen * Math.PI;
     const frontWorldRz = frontDirAngle - Math.PI;
     frontCoverPivot.rotation.z = frontWorldRz - spineRz;
 
-    // Center the album horizontally whether closed front, open wide, or closed back!
+    // Keep the album smoothly centered on screen across closed front, wide open, and closed back
     bookBody.position.x =
-      THREE.MathUtils.lerp(-ALBUM_W * 0.5, 0, spineOpen) +
-      THREE.MathUtils.lerp(0, ALBUM_W * 0.5, spineBackClose);
+      THREE.MathUtils.lerp(-ALBUM_W * 0.5, SPINE_W * 0.5, spineOpen) +
+      THREE.MathUtils.lerp(0, SPINE_W * 0.5 + ALBUM_W * 0.5, spineBackClose);
 
-    // 4. BACK SHEET (idx = 10, Halaman 20): 100% rigid flat board glued flush to inside of Back Cover from open to closed!
-    const coverInset = BOARD_T * 0.5 + 0.5 * SHEET_T;
-    const bDirX = Math.cos(backDirAngle);
-    const bDirY = Math.sin(backDirAngle);
-    const bInX = -Math.sin(backDirAngle);
-    const bInY = Math.cos(backDirAngle);
-    const bBaseX = xA + bInX * coverInset;
-    const bBaseY = yA + bInY * coverInset;
-    const backDepth = (rightBoards - 0.5) * SHEET_T;
-    const bTargetOpenX = seamX + sinR * backDepth;
-    const bTargetOpenY = ySeam - cosR * backDepth;
-    const bAlongOpen = (bTargetOpenX - bBaseX) * cosR + (bTargetOpenY - bBaseY) * -sinR;
-    const bAlongOffset = THREE.MathUtils.lerp(
-      closedEdgeX,
-      bAlongOpen,
-      Math.pow(1 - backSwing, 1.55)
-    );
-    positionRigidFlushSheet(
-      backSheet,
-      bBaseX + bDirX * bAlongOffset,
-      bBaseY + bDirY * bAlongOffset,
-      backDirAngle
-    );
+    // 3. Spine reference coordinates
+    const closedEdgeX = BOARD_T * 0.5 + 0.004;
+    const xMid = -SPINE_W * 0.5;
 
-    // 5. FRONT SHEET (idx = 0, Halaman 1): 100% rigid flat board glued flush to inside of Front Cover from 0° to 180°!
-    const xB = xA - SPINE_W * Math.cos(spineRz);
-    const yB = yA - SPINE_W * Math.sin(spineRz);
-    const dirX = Math.cos(frontDirAngle);
-    const dirY = Math.sin(frontDirAngle);
-    const inX = Math.sin(frontDirAngle);
-    const inY = -Math.cos(frontDirAngle);
+    // 4. ALL RIGID TURNING LEAVES (25 double-sided magnetic sheets OR 9 flush-mount leaves):
+    //    - Magnetic 30x30: distributed in true bookbinding order across the black spine with pinned-root taper.
+    //    - Lay-Flat 34x25: 100% coplanar flat panoramic spread at exact xMid & baseSpineRoot (0.000mm gap, 0.000mm step!).
+    const openFlatFactor = spineOpen * (1 - spineBackClose);
+    const bottomReserve = isMagnetic ? 0 : 1; // Flush-mount reserves 1 board thickness for frontSheet/backSheet
+    const spineMargin = (SPINE_W - BLOCK_T) * 0.5;
+    const baseSpineRoot = BOARD_T + 0.5 * SHEET_T;
+    const clampedPageProg = Math.min(pageProgress, LEAF_COUNT) * pageGate;
 
-    const baseX = xB + inX * coverInset;
-    const baseY = yB + inY * coverInset;
-    const frontDepth = (leftBoards - 0.5) * SHEET_T;
-    const targetOpenX = seamX - sinL * frontDepth;
-    const targetOpenY = ySeam - cosL * frontDepth;
-    const alongOpen = (targetOpenX - baseX) * -cosL + (targetOpenY - baseY) * -sinL;
-    const alongOffset = THREE.MathUtils.lerp(closedEdgeX, alongOpen, Math.pow(frontOpen, 1.55));
+    let leaf0Ax = xMid;
+    let leaf0Y = baseSpineRoot;
+    let leafLastAx = xMid;
+    let leafLastY = baseSpineRoot;
 
-    positionRigidFlushSheet(
-      frontSheet,
-      baseX + dirX * alongOffset,
-      baseY + dirY * alongOffset,
-      frontDirAngle
-    );
-
-    // 6. ALL 9 RIGID FLUSH-MOUNT TURNING LEAVES (idx = 1..9):
-    //    100% dead-flat rigid PVC boards at rest — ZERO curved gutter lipatan, ZERO step, ZERO lifting!
     for (let i = 0; i < LEAF_COUNT; i++) {
-      const tTurn = tTurns[i];
-      const aboveR = Math.max(0, i - turnedCount);
-      const aboveL = Math.max(0, turnedCount - (i + 1));
-      const depthR = (aboveR + 0.5) * SHEET_T;
-      const depthL = (aboveL + 0.5) * SHEET_T;
+      // Gentle resting dead-zone around integer spreads so Lay-Flat pages lock 100% flat without accidental hairline lift
+      const rawTurn = isMagnetic
+        ? Math.max(0, pageProgress - i) * pageGate
+        : ((pageProgress - i) * pageGate - 0.03) / 0.94;
+      const tTurn = easeInOutCubic(THREE.MathUtils.clamp(rawTurn, 0, 1));
+      tTurns[i] = tTurn;
 
-      const axR = seamX + sinR * depthR;
-      const ayR = ySeam - cosR * depthR;
-      const axL = seamX - sinL * depthL;
-      const ayL = ySeam - cosL * depthL;
+      const xOpen = isMagnetic
+        ? -SPINE_W + spineMargin + (i + 0.5) * SHEET_T
+        : xMid; // Exact zero-gap center seam for Flush-Mount Lay-Flat (Album Sambung)
+      const axLeaf =
+        THREE.MathUtils.lerp(closedEdgeX, xOpen, spineOpen) +
+        THREE.MathUtils.lerp(0, -SPINE_W - closedEdgeX - xOpen, spineBackClose);
 
-      const sinFlip = Math.sin(tTurn * Math.PI);
-      const ax = THREE.MathUtils.lerp(axR, axL, tTurn);
-      const ay = THREE.MathUtils.lerp(ayR, ayL, tTurn) + sinFlip * (0.5 * SHEET_T);
-      const angle = THREE.MathUtils.lerp(-tiltR, Math.PI + tiltL, tTurn);
+      const yR = BOARD_T + (bottomReserve + (LEAF_COUNT - 1 - i) + 0.5) * SHEET_T;
+      const yL = BOARD_T + (bottomReserve + i + 0.5) * SHEET_T;
 
-      positionRigidFlushSheet(leaves[i], ax, ay, angle, sinFlip * 0.025);
+      const angle = tTurn * Math.PI;
+      const cosA = Math.cos(angle);
+      const sinFlip = Math.sin(angle);
+
+      let yLeafRoot = baseSpineRoot;
+      if (!isMagnetic) {
+        // Active left & right pages meet at exact baseSpineRoot (0.000mm vertical step at xMid);
+        // buried PVC sheets sit 0.0004 below per depth level at xMid and expand cleanly to FULL 1.15mm/sheet stack thickness!
+        const depthRight = Math.max(0, i - clampedPageProg);
+        const depthLeft = Math.max(0, clampedPageProg - 1 - i);
+        const depthBelowTop = Math.max(depthRight, depthLeft);
+        yLeafRoot = baseSpineRoot - depthBelowTop * 0.0004;
+      }
+
+      const dropR = yR - yLeafRoot;
+      const dropL = yL - yLeafRoot;
+      const wR = Math.max(0, cosA);
+      const wL = Math.max(0, -cosA);
+      const liftDelta = (dropR * wR + dropL * wL) * openFlatFactor;
+
+      // Binding root (d = 0) stays 100% pinned to the spine whenever open; expands smoothly to full stacked height when cover closes.
+      const yStackFlat = THREE.MathUtils.lerp(yR, yL, tTurn);
+      const yAnchor = THREE.MathUtils.lerp(yStackFlat, yLeafRoot, openFlatFactor);
+      const flexAmount = Math.pow(sinFlip, 1.5) * (isMagnetic ? 0.018 : 0.014);
+
+      if (i === 0) {
+        leaf0Ax = axLeaf;
+        leaf0Y = yAnchor;
+      }
+      if (i === LEAF_COUNT - 1) {
+        leafLastAx = axLeaf;
+        leafLastY = yAnchor;
+      }
+
+      positionRigidAlbumSheet(
+        leaves[i],
+        axLeaf,
+        yAnchor,
+        angle,
+        flexAmount,
+        liftDelta,
+        TAPER_ZONE_LEN
+      );
+
+      // Subtle physical shading ONLY while a leaf is standing upright mid-turn; 100% pure #FFFFFF when flat!
+      const turnShade = 1.0 - sinFlip * 0.14;
+      const topIdx = isMagnetic ? i * 2 : 1 + i * 2;
+      const botIdx = isMagnetic ? i * 2 + 1 : 2 + i * 2;
+      pageMats[topIdx]?.color.setScalar(turnShade);
+      pageMats[botIdx]?.color.setScalar(turnShade);
+    }
+
+    // 5. Flush-mount cover-mounted sheets (Spread 1/10 frontSheet + Spread 10/10 backSheet):
+    //    Inner crease (d = 0) stays 100% permanently pinned to Leaf 0 / Leaf 8 with 0.000mm gap across 0°..180°!
+    if (backSheet && frontSheet) {
+      const coverInset = BOARD_T * 0.5 + 0.5 * SHEET_T;
+      const clampedProg = Math.min(pageProgress, LEAF_COUNT);
+      const frontBuriedDrop =
+        0.0004 * THREE.MathUtils.smoothstep(clampedProg, 0.7, 1.0) * openFlatFactor;
+      const backBuriedDrop =
+        0.0004 *
+        (1 - THREE.MathUtils.smoothstep(clampedProg, LEAF_COUNT - 1.0, LEAF_COUNT - 0.7)) *
+        openFlatFactor;
+
+      // Back mounted sheet (right half of Spread 10/10): pinned at Leaf 8's exact crease -> aimed at Back Cover's outer tip
+      const bStartX = leafLastAx;
+      const bStartY = leafLastY + SHEET_T * backSwing - backBuriedDrop;
+      const bTipAlong = PAGE_W + THREE.MathUtils.lerp(xMid, closedEdgeX, backSwing);
+      const bEndX = xA - Math.sin(backDirAngle) * coverInset + Math.cos(backDirAngle) * bTipAlong;
+      const bEndY = yA + Math.cos(backDirAngle) * coverInset + Math.sin(backDirAngle) * bTipAlong;
+      const backSheetAngle =
+        backSwing <= 1e-4
+          ? 0
+          : backSwing >= 1 - 1e-4
+            ? Math.PI
+            : Math.atan2(bEndY - bStartY, bEndX - bStartX);
+
+      const backClearance = coverInset + 0.0012 * (1 - backSwing * 0.5);
+      positionCoverMountedSheet(
+        backSheet,
+        bStartX,
+        bStartY,
+        backSheetAngle,
+        xA,
+        yA,
+        backDirAngle,
+        false,
+        xA,
+        yA,
+        spineRz,
+        SPINE_W,
+        backClearance
+      );
+
+      // Front mounted sheet (left half of Spread 1/10): pinned at Leaf 0's exact crease -> aimed at Front Cover's outer tip
+      const xB = xA - SPINE_W * Math.cos(spineRz);
+      const yB = yA - SPINE_W * Math.sin(spineRz);
+      const fStartX = leaf0Ax;
+      const fStartY =
+        leaf0Y + SHEET_T * (1 - frontOpen) - SHEET_T * spineBackClose - frontBuriedDrop;
+      const fTipOffset = THREE.MathUtils.lerp(
+        closedEdgeX,
+        -SPINE_W * 0.5,
+        frontOpen * (1 - spineBackClose)
+      );
+      const fTipAlong = PAGE_W + fTipOffset;
+      const fEndX = xB + Math.sin(frontDirAngle) * coverInset + Math.cos(frontDirAngle) * fTipAlong;
+      const fEndY = yB - Math.cos(frontDirAngle) * coverInset + Math.sin(frontDirAngle) * fTipAlong;
+      const frontSheetAngle =
+        frontOpen <= 1e-4
+          ? 0
+          : frontOpen >= 1 - 1e-4
+            ? Math.PI
+            : Math.atan2(fEndY - fStartY, fEndX - fStartX);
+
+      const frontClearance = coverInset + 0.0012 * THREE.MathUtils.smoothstep(frontOpen, 0.15, 0.45);
+      positionCoverMountedSheet(
+        frontSheet,
+        fStartX,
+        fStartY,
+        frontSheetAngle,
+        xB,
+        yB,
+        frontDirAngle,
+        true,
+        xA,
+        yA,
+        spineRz,
+        SPINE_W,
+        frontClearance
+      );
     }
   };
 
@@ -668,7 +961,10 @@ export function createWeddingAlbumRig(
     const corner =
       CORNER_FINISHES.find((c) => c.id === nextConfig.cornerFinish) ?? CORNER_FINISHES[0];
 
-    const nextFront = createFrontCoverTextures(nextConfig, maxAnisotropy);
+    const nextFront = createFrontCoverTextures(
+      { ...nextConfig, albumType },
+      maxAnisotropy
+    );
     frontTopMat.map = nextFront.albedoMap;
     frontTopMat.normalMap = nextFront.normalMap;
     frontTopMat.roughnessMap = nextFront.roughnessMap;
@@ -685,31 +981,52 @@ export function createWeddingAlbumRig(
     plainLeather.dispose();
     plainLeather = nextPlain;
 
-    endpaperMat.color.set(theme.endpaperHex);
+    endpaperMat.color.set(isMagnetic ? '#131211' : theme.endpaperHex);
     cornerMetalMat.color.set(corner.metalHex);
     cornerMetalMat.roughness = corner.roughness;
 
-    // Regenerate all 10 seamless panoramic "Album Sambung" spreads (20 halaman)
-    for (let s = 0; s < TOTAL_SHEETS; s++) {
-      const pair = createPanoramicSpreadTextures(
-        s,
-        nextConfig.coupleNames,
-        foil.primaryHex,
-        maxAnisotropy,
-        loadedImages
-      );
-      const oldLeft = pageTextures[s * 2];
-      const oldRight = pageTextures[s * 2 + 1];
-      pageTextures[s * 2] = pair.leftTex;
-      pageTextures[s * 2 + 1] = pair.rightTex;
+    if (isMagnetic) {
+      for (let p = 1; p <= spec.totalPages; p++) {
+        const idx = p - 1;
+        const nextTex = createMagneticCollagePageTexture(
+          p,
+          p % 2 === 0,
+          nextConfig.coupleNames,
+          maxAnisotropy,
+          loadedImages,
+          nextConfig.collageStyle,
+          nextConfig.collageSeed
+        );
+        const oldTex = pageTextures[idx];
+        pageTextures[idx] = nextTex;
+        pageMats[idx].map = nextTex;
+        pageMats[idx].needsUpdate = true;
+        oldTex?.dispose();
+      }
+    } else {
+      for (let s = 0; s < TOTAL_SHEETS; s++) {
+        const pair = createPanoramicSpreadTextures(
+          s,
+          nextConfig.coupleNames,
+          foil.primaryHex,
+          maxAnisotropy,
+          loadedImages,
+          nextConfig.collageStyle,
+          nextConfig.collageSeed
+        );
+        const oldLeft = pageTextures[s * 2];
+        const oldRight = pageTextures[s * 2 + 1];
+        pageTextures[s * 2] = pair.leftTex;
+        pageTextures[s * 2 + 1] = pair.rightTex;
 
-      pageMats[s * 2].map = pair.leftTex;
-      pageMats[s * 2].needsUpdate = true;
-      pageMats[s * 2 + 1].map = pair.rightTex;
-      pageMats[s * 2 + 1].needsUpdate = true;
+        pageMats[s * 2].map = pair.leftTex;
+        pageMats[s * 2].needsUpdate = true;
+        pageMats[s * 2 + 1].map = pair.rightTex;
+        pageMats[s * 2 + 1].needsUpdate = true;
 
-      oldLeft?.dispose();
-      oldRight?.dispose();
+        oldLeft?.dispose();
+        oldRight?.dispose();
+      }
     }
   };
 
@@ -726,6 +1043,8 @@ export function createWeddingAlbumRig(
 
   return {
     root,
+    albumType,
+    maxPageProgress: MAX_PROG,
     setPose,
     updateConfig,
     dispose,

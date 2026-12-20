@@ -7,11 +7,60 @@ export type CoverThemeId =
   | 'espresso-suede'
   | 'sage-linen';
 
+export type AlbumTypeId = 'magnetic-30x30' | 'flush-mount';
 export type FoilFinishId = 'gold' | 'rose-gold' | 'silver';
 export type CornerFinishId = 'silver' | 'gold' | 'gunmetal';
 export type StudioThemeId = 'warm-wood' | 'artisan-mat' | 'ivory-gallery' | 'dark-gold';
 export type AspectRatioMode = 'free' | '9:16' | '16:9';
 export type AnimationMode = 'cinematic' | 'orbit' | 'open' | 'foil-macro';
+export type CollageStyleId = 'mixed' | 'editorial' | 'mosaic' | 'creative' | 'panoramic';
+
+export interface CollageStyleSpec {
+  id: CollageStyleId;
+  label: string;
+}
+
+export const COLLAGE_STYLES: CollageStyleSpec[] = [
+  { id: 'mixed', label: '12 Variasi' },
+  { id: 'editorial', label: 'Majalah' },
+  { id: 'mosaic', label: 'Mosaik' },
+  { id: 'creative', label: 'Kreatif' },
+  { id: 'panoramic', label: 'Panoramik' },
+];
+
+export interface AlbumTypeSpec {
+  id: AlbumTypeId;
+  label: string;
+  sizeLabel: string;
+  totalPages: number;
+  leafCount: number;
+  maxPageProgress: number; // includes +1 for closing Back Cover
+  albumW: number;
+  albumD: number;
+}
+
+export const ALBUM_TYPES: Record<AlbumTypeId, AlbumTypeSpec> = {
+  'magnetic-30x30': {
+    id: 'magnetic-30x30',
+    label: 'Magnetic 30×30 (50 Hal)',
+    sizeLabel: '30×30 cm (1:1) · 50 Halaman · 5 Foto 4R/Hal',
+    totalPages: 50,
+    leafCount: 25,
+    maxPageProgress: 26, // 0..25 flips all 25 double-sided magnetic leaves (Hal 1..50); 25..26 closes Back Cover
+    albumW: 3.0,
+    albumD: 3.0,
+  },
+  'flush-mount': {
+    id: 'flush-mount',
+    label: 'Lay-Flat 34×25 (20 Hal)',
+    sizeLabel: '34×25 cm · 10 Sheet (20 Halaman)',
+    totalPages: 20,
+    leafCount: 9,
+    maxPageProgress: 10, // 0..9 flips 10 spreads (Hal 1..20); 9..10 closes Back Cover
+    albumW: 3.4,
+    albumD: 2.5,
+  },
+};
 
 export interface CoverThemeSpec {
   id: CoverThemeId;
@@ -41,12 +90,15 @@ export interface CornerSpec {
 }
 
 export interface AlbumConfig {
+  albumType: AlbumTypeId;
   coupleNames: string;
   coverSubtitle: string;
   coverThemeId: CoverThemeId;
   foilFinish: FoilFinishId;
   cornerFinish: CornerFinishId;
   customInnerPhotos: string[];
+  collageStyle: CollageStyleId;
+  collageSeed: number;
 }
 
 export interface PromoOverlayConfig {
@@ -158,17 +210,20 @@ export const CORNER_FINISHES: CornerSpec[] = [
 ];
 
 export const DEFAULT_ALBUM_CONFIG: AlbumConfig = {
-  coupleNames: 'Dewi & Angga',
+  albumType: 'magnetic-30x30',
+  coupleNames: 'Pratamavisual Photography',
   coverSubtitle: '',
   coverThemeId: 'ivory-linen',
   foilFinish: 'gold',
-  cornerFinish: 'silver',
+  cornerFinish: 'gold',
   customInnerPhotos: [],
+  collageStyle: 'mixed',
+  collageSeed: 0,
 };
 
 export const DEFAULT_PROMO_OVERLAY: PromoOverlayConfig = {
   enabled: false,
-  brandName: 'Signature Flush-Mount Album',
-  tagline: 'Fine Leatherette Cover · Emboss Gold Foil · Seamless Lay-Flat',
+  brandName: 'Signature Magnetic Album 30×30',
+  tagline: '50 Halaman · Kolase 5 Foto 4R per Halaman · Kulit Emboss Foil',
   ctaText: 'Custom Nama & Desain Eksklusif',
 };

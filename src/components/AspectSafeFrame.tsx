@@ -14,19 +14,19 @@ export const AspectSafeFrame: React.FC<AspectSafeFrameProps> = ({
 }) => {
   const isConstrained = aspectRatio !== 'free';
 
-  // Compute safe-frame dimensions that gracefully fit inside the viewport
+  // Compute safe-frame dimensions that gracefully fit inside the unobstructed viewport
   const frameStyle: React.CSSProperties =
     aspectRatio === '9:16'
       ? {
           aspectRatio: '9 / 16',
-          height: hudCollapsed ? '86vh' : '74vh',
+          height: hudCollapsed ? '88vh' : '82vh',
           maxWidth: '92vw',
         }
       : aspectRatio === '16:9'
         ? {
             aspectRatio: '16 / 9',
-            width: 'min(86vw, 1140px)',
-            maxHeight: hudCollapsed ? '84vh' : '72vh',
+            width: 'min(88vw, 1180px)',
+            maxHeight: hudCollapsed ? '86vh' : '80vh',
           }
         : {};
 
@@ -74,7 +74,7 @@ export const AspectSafeFrame: React.FC<AspectSafeFrameProps> = ({
         promoOverlay.enabled && (
           <div
             className={`absolute inset-x-0 text-center transition-all duration-300 ${
-              hudCollapsed ? 'bottom-12' : 'bottom-44 md:bottom-40'
+              hudCollapsed ? 'bottom-8' : 'bottom-16'
             }`}
           >
             <div className="mx-auto max-w-xl px-6">
